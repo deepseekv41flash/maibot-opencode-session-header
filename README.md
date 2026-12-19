@@ -35,7 +35,9 @@ MaiBot 允许插件注册自己的 **LLM Provider**（对应模型配置里的 `
 4. 未命中时**不添加任何请求头**，请求体原样转发 —— 与内置客户端行为一致；
 5. 把网关响应还原成宿主可消费的结构 —— **优先返回新版 Item 数组**
    （`output_items` + `item_schema_version`），同时保留 `content`/`reasoning_content`/
-   `tool_calls` 标量字段以兼容旧版宿主（见 5.2）。
+   `tool_calls` 标量字段以兼容旧版宿主（见 5.2）；
+6. 宿主的 `embedding`（嵌入）操作也由同一 Provider 承接：转发 `POST /embeddings`，
+   并把 OpenCode 推理网关的模型根自动归一化到 `/inference/[go/]openai/v1`（见 5.3）。
 
 线上协议由你选用的 `client_type` 决定，**不再有全局协议开关**，因此两种协议
 可以同时使用（见 5.1）。
@@ -172,6 +174,9 @@ thread-id, x-thread-id, chat-id, x-chat-id
 
 两者**可以同时启用**：同一台机器人上，一部分模型走 chat、另一部分走 responses。
 
+两种 `client_type` 同时也都承接宿主的 `embedding` 操作（嵌入模型不需要单独再建
+Provider），具体见 5.3。
+
 ### 怎么让两种协议并存
 
 `client_type` 挂在 **API Provider** 上，而模型通过 `api_provider` 引用服务商。
@@ -280,6 +285,36 @@ result["output_items"] = [
 
 配置无需改动，升级插件版本即可。
 
+## 5.3 嵌入模型（`embedding` 操作）
+
+把嵌入模型的 API Provider 也指向本插件后，宿主发来的嵌入请求会被转发到
+OpenAI 兼容的 `POST /embeddings`：
+
+* 请求体：`{"model": <model_identifier>, "input": <embedding_input>}`；
+  `extra_params` 里的其他字段（如 `dimensions`、`encoding_format`）原样透传，
+  `input` / `model` 由插件承载；
+* 响应：读取 `data[0].embedding`（浮点数组，或 `encoding_format = "base64"` 时的
+  小端 float32），并把 `usage` 映射成宿主格式；
+* 会话头照常注入（OpenCode 的嵌入端点并不要求它，带上不影响结果）。
+
+### 端点是怎么确定的
+
+OpenCode 推理网关把所有 API 家族挂在 `/inference` 根下，而模型配置里的 Base URL
+常常只写到「模型根」，两者并不相同：
+
+| 配置的 `base_url` | 嵌入实际请求 |
+|---|---|
+| `https://opencode.ai/inference/go/v1` | `https://opencode.ai/inference/go/openai/v1/embeddings` |
+| `https://opencode.ai/inference/openai/v1` | `https://opencode.ai/inference/openai/v1/embeddings`（不变） |
+| `https://api.example.com/v1` | `https://api.example.com/v1/embeddings`（不干预） |
+
+规则：URL 路径里含 `/inference` 时，保留 `/inference`（以及可选的 `go`）前缀，
+再拼上 `openai/v1/embeddings`；其他网关一律 `{base_url}/embeddings`。
+实现见 `openai_transport.resolve_inference_endpoint`。
+
+> 只支持**文本**嵌入。宿主的 `image_embedding`（图片嵌入）与
+> `audio_transcription`（语音转写）操作仍不支持，会返回明确的错误信息。
+
 ## 6. 命令与工具
 
 | 类型 | 名称 | 用途 |
@@ -377,7 +412,7 @@ print('OK', m.id, m.version) if m else print('FAIL', v.errors)"
 
 ## 9. 已知限制
 
-* 只处理 `response` 操作（对话），不支持 embedding / 语音转写；
+* 只处理 `response`（对话）与 `embedding`（文本嵌入）操作；不支持图片嵌入与语音转写；
 * 不启用流式：`force_stream_mode` 会被忽略，结果与非流式调用一致，只是首字延迟略高；
 * 宿主发送的是「Context Item」快照，插件按主程序规则投影成 `messages`（或 Responses 的
   `input`）；遇到未知 Item 类型会跳过而不是让请求失败，同时按数量与类型记一条 warning，
@@ -436,6 +471,18 @@ opencode-session-header/
 `999.999.999`，只认真约束 `min_version`。
 
 ## 12. 变更记录
+
+### 未发布
+
+* **支持嵌入模型（`embedding` 操作）**：宿主的嵌入请求现在会被转发到 OpenAI 兼容的
+  `POST /embeddings`；OpenCode 推理网关的模型根（如 `/inference/go/v1`）会被归一化到
+  真实家族路径（`/inference/go/openai/v1/embeddings`），普通网关仍为
+  `{base_url}/embeddings`。
+* `openai_transport.resolve_inference_endpoint`：纯函数端点解析，
+  `/inference` 根下按 `[go/]` + API 家族拼接，其他网关原样返回。
+* `openai_wire.parse_embedding_output` / `build_embedding_result`：解析浮点数组与
+  `encoding_format = "base64"`（小端 float32）的向量，并映射 `usage`。
+* 新增 10 个离线单元测试（68 → 78），覆盖端点解析与嵌入线格式。
 
 ### 1.5.2
 

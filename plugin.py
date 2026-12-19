@@ -16,6 +16,11 @@ OpenCode 的 API Provider 的 ``client_type`` 设为下面二者之一：
 * ``opencode-session-responses`` —— 走 ``POST /responses``。
 
 两者可以同时存在，因此不同模型可以分别使用两种协议。
+
+除对话外，两种 ``client_type`` 也都能承接宿主的 ``embedding`` 操作
+（``POST /embeddings``）：OpenCode 推理网关的嵌入端点位于
+``/inference/<go/>openai/v1/embeddings``，与本插件自动解析的模型根不同，
+具体见 :func:`openai_transport.resolve_inference_endpoint`。
 """
 
 from __future__ import annotations
@@ -36,15 +41,19 @@ from maibot_sdk.types import ToolParameterInfo, ToolParamType
 
 from .openai_transport import (
     DEFAULT_CHAT_COMPLETIONS_PATH,
+    EMBEDDINGS_PATH,
+    INFERENCE_OPENAI_FAMILY,
     RESPONSES_PATH,
     JsonTransport,
     OpenCodeTransportError,
     TransportSettings,
+    resolve_inference_endpoint,
 )
 from .openai_wire import (
     KNOWN_ITEM_SCHEMA_VERSION,
     build_chat_messages,
     build_chat_tools,
+    build_embedding_result,
     build_responses_input,
     build_responses_text_config,
     build_responses_tools,
@@ -91,6 +100,9 @@ _RESPONSES_RESERVED_BODY_KEYS = _RESERVED_BODY_KEYS | {
     "store",
     "text",
 }
+
+#: 嵌入协议下由本插件显式承载、不应再从 ``extra_params`` 平铺进来的字段。
+_EMBEDDING_RESERVED_BODY_KEYS = frozenset({"input", "model"})
 
 #: 两种线上协议；由模型配置里选用的 client_type 决定，不再有全局开关。
 PROTOCOL_CHAT_COMPLETIONS = "chat_completions"
@@ -317,7 +329,7 @@ class OpenCodeSessionHeaderPlugin(MaiBotPlugin, LLMProviderBase):
         """Chat Completions 协议的 Provider 入口。
 
         Args:
-            operation: 操作类型，目前仅支持 ``response``。
+            operation: 操作类型，支持 ``response`` 与 ``embedding``。
             request: 宿主序列化后的 LLM 请求。
             **kwargs: 预留的额外参数。
 
@@ -347,7 +359,7 @@ class OpenCodeSessionHeaderPlugin(MaiBotPlugin, LLMProviderBase):
         """Responses 协议的 Provider 入口。
 
         Args:
-            operation: 操作类型，目前仅支持 ``response``。
+            operation: 操作类型，支持 ``response`` 与 ``embedding``。
             request: 宿主序列化后的 LLM 请求。
             **kwargs: 预留的额外参数。
 
@@ -367,11 +379,11 @@ class OpenCodeSessionHeaderPlugin(MaiBotPlugin, LLMProviderBase):
         operation: str,
         request: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
-        """校验操作类型后转交 :meth:`get_response`。
+        """校验操作类型后转交给对应实现。
 
         Args:
-            protocol: 本次使用的线上协议。
-            operation: 操作类型。
+            protocol: 本次使用的线上协议（仅对话请求使用）。
+            operation: 操作类型，支持 ``response`` 与 ``embedding``。
             request: 宿主序列化后的 LLM 请求。
 
         Returns:
@@ -381,8 +393,13 @@ class OpenCodeSessionHeaderPlugin(MaiBotPlugin, LLMProviderBase):
             ValueError: 操作类型不受支持时抛出。
         """
 
+        if operation == "embedding":
+            return await self.get_embedding(dict(request or {}))
         if operation != "response":
-            raise ValueError(f"OpenCode 会话头注入 Provider 暂不支持操作类型: {operation!r}")
+            raise ValueError(
+                f"OpenCode 会话头注入 Provider 暂不支持操作类型: {operation!r}；"
+                "目前支持 response 与 embedding"
+            )
         return await self.get_response(dict(request or {}), protocol=protocol)
 
     async def get_response(
@@ -412,20 +429,7 @@ class OpenCodeSessionHeaderPlugin(MaiBotPlugin, LLMProviderBase):
         model_info = dict(request.get("model_info") or {})
         base_url = str(api_provider.get("base_url") or "")
 
-        matched = self._endpoint_matched(base_url)
-
-        seed: SessionSeed | None = None
-        injected: dict[str, str] = {}
-        if config.plugin.enabled and matched:
-            seed = self._resolve_seed(api_provider, model_info, request, base_url)
-            token = derive_session_token(
-                seed.value,
-                salt=config.session_header.salt,
-                length=config.session_header.token_length,
-                alphabet=config.session_header.token_alphabet,
-            )
-            for header_name in self._header_names():
-                injected[header_name] = token
+        matched, seed, injected = self._session_headers(api_provider, model_info, request, base_url)
 
         timeout_seconds = self._resolve_timeout(api_provider)
         path, body = self._build_protocol_request(protocol, request, model_info)
@@ -455,6 +459,70 @@ class OpenCodeSessionHeaderPlugin(MaiBotPlugin, LLMProviderBase):
         else:
             result = self._build_chat_result(transport_result.payload, model_info, api_provider)
         return self._finalize_result(result, request)
+
+    async def get_embedding(self, request: dict[str, Any]) -> dict[str, Any]:
+        """转发一次嵌入请求（``POST /embeddings``），并按需注入会话头。
+
+        Args:
+            request: 宿主序列化后的嵌入请求（``embedding_input`` /
+                ``model_info`` / ``api_provider``）。
+
+        Returns:
+            dict[str, Any]: 含 ``embedding`` 向量的响应字典。
+
+        Raises:
+            RuntimeError: 传输失败、网关返回异常或响应无法解析时抛出。
+        """
+
+        if not self._transport_configured:
+            self._apply_transport_settings()
+        api_provider = dict(request.get("api_provider") or {})
+        model_info = dict(request.get("model_info") or {})
+        base_url = str(api_provider.get("base_url") or "")
+
+        embedding_input = str(request.get("embedding_input") or "")
+        if not embedding_input:
+            raise RuntimeError("OpenCode 会话头注入 Provider: 嵌入请求缺少 embedding_input")
+
+        matched, seed, injected = self._session_headers(api_provider, model_info, request, base_url)
+
+        body: dict[str, Any] = {
+            "model": str(model_info.get("model_identifier") or ""),
+            "input": embedding_input,
+        }
+        body.update(self._collect_extra_body(model_info.get("extra_params"), _EMBEDDING_RESERVED_BODY_KEYS))
+        body.update(self._collect_extra_body(request.get("extra_params"), _EMBEDDING_RESERVED_BODY_KEYS))
+
+        # OpenCode 的嵌入端点位于 {inference 根}/[go/]openai/v1/embeddings，
+        # 而不是模型根 /inference/go/v1 下，交给 resolve_inference_endpoint 归一化。
+        endpoint_base, endpoint_path = resolve_inference_endpoint(
+            base_url, INFERENCE_OPENAI_FAMILY, EMBEDDINGS_PATH
+        )
+        try:
+            transport_result = await self._transport.post_json(
+                base_url=endpoint_base,
+                body=body,
+                api_provider=api_provider,
+                injected_headers=injected,
+                timeout_seconds=self._resolve_timeout(api_provider),
+                path=endpoint_path,
+            )
+        except OpenCodeTransportError as exc:
+            raise RuntimeError(f"OpenCode 会话头注入 Provider 嵌入请求失败: {exc}") from exc
+
+        if self.config.session_header.verbose:
+            self.ctx.logger.info(
+                "OpenCode 会话头注入: "
+                f"endpoint={transport_result.endpoint} operation=embedding matched={matched} "
+                f"injected={sorted(injected)} seed_source={seed.source if seed else '<未解析>'} "
+                f"status={transport_result.status_code} latency={transport_result.latency_ms}ms"
+            )
+
+        return build_embedding_result(
+            transport_result.payload,
+            model_name=str(model_info.get("name") or model_info.get("model_identifier") or ""),
+            provider_name=str(api_provider.get("name") or ""),
+        )
 
     # ── 命令 ───────────────────────────────────────────────────
 
@@ -690,6 +758,39 @@ class OpenCodeSessionHeaderPlugin(MaiBotPlugin, LLMProviderBase):
 
         key = f"{api_provider.get('name') or 'provider'}|{extract_host(base_url) or 'unknown'}"
         return SessionSeed(value=self._seed_store_instance().get(key), source=f"fallback:{key}")
+
+    def _session_headers(
+        self,
+        api_provider: Mapping[str, Any],
+        model_info: Mapping[str, Any],
+        request: Mapping[str, Any],
+        base_url: str,
+    ) -> tuple[bool, SessionSeed | None, dict[str, str]]:
+        """解析本次请求要注入的会话头。
+
+        Args:
+            api_provider: API Provider 配置快照。
+            model_info: 模型信息快照。
+            request: 完整请求快照。
+            base_url: 当前 Base URL。
+
+        Returns:
+            tuple[bool, SessionSeed | None, dict[str, str]]:
+            ``(是否命中 OpenCode 端点, 会话种子, 待注入的头)``。
+        """
+
+        matched = self._endpoint_matched(base_url)
+        if not (self.config.plugin.enabled and matched):
+            return matched, None, {}
+        seed = self._resolve_seed(api_provider, model_info, request, base_url)
+        token = derive_session_token(
+            seed.value,
+            salt=self.config.session_header.salt,
+            length=self.config.session_header.token_length,
+            alphabet=self.config.session_header.token_alphabet,
+        )
+        injected = {header_name: token for header_name in self._header_names()}
+        return matched, seed, injected
 
     @staticmethod
     def _extract_headers(extra_params: Any) -> Mapping[str, Any]:
