@@ -14,6 +14,7 @@ import json
 import time
 from dataclasses import dataclass
 from typing import Any, Mapping
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -24,6 +25,12 @@ DEFAULT_CHAT_COMPLETIONS_PATH = "/chat/completions"
 
 #: Responses API 端点路径。
 RESPONSES_PATH = "/responses"
+
+#: OpenAI 兼容嵌入端点路径。
+EMBEDDINGS_PATH = "/embeddings"
+
+#: OpenCode 推理网关里 OpenAI 兼容 API 的家族前缀。
+INFERENCE_OPENAI_FAMILY = "openai/v1"
 
 #: 视为「该端点不存在」的状态码，用于在错误信息里给出可读提示。
 UNSUPPORTED_ENDPOINT_STATUS = frozenset({404, 405, 501})
@@ -86,6 +93,46 @@ def build_endpoint(base_url: str, path: str = DEFAULT_CHAT_COMPLETIONS_PATH) -> 
     normalized_base = str(base_url or "").strip().rstrip("/")
     normalized_path = "/" + str(path or DEFAULT_CHAT_COMPLETIONS_PATH).strip().lstrip("/")
     return f"{normalized_base}{normalized_path}"
+
+
+def resolve_inference_endpoint(base_url: str, family: str, path: str) -> tuple[str, str]:
+    """把模型根 Base URL 解析为目标 API 家族的 ``(base_url, path)``。
+
+    OpenCode 的推理网关把所有 API 家族挂在同一个 ``/inference`` 根下
+    （``/inference/openai/v1``、``/inference/systemone/v1``，Go 订阅再多
+    一层 ``/inference/go/...``），而模型配置里的 Base URL 往往只写到
+    ``/inference/go/v1`` 这样的「模型根」。直接拼 ``/embeddings`` 会得到
+    ``/inference/go/v1/embeddings``（实测 404），因此这里保留
+    ``/inference``（以及可选的 ``go``）前缀，再拼上目标家族。
+
+    不含 ``/inference`` 的普通 OpenAI 兼容网关原样返回，行为不变。
+
+    Args:
+        base_url: Provider 的 Base URL。
+        family: 目标 API 家族前缀，例如 ``openai/v1``。
+        path: 家族内的端点路径，例如 ``/embeddings``。
+
+    Returns:
+        tuple[str, str]: 请求用的 Base URL 与端点路径。
+    """
+
+    raw = str(base_url or "").strip()
+    family_segments = [segment for segment in str(family or "").split("/") if segment]
+    if not raw or not family_segments:
+        return raw, path
+
+    parts = urlsplit(raw)
+    segments = [segment for segment in parts.path.split("/") if segment]
+    if not parts.netloc or "inference" not in segments:
+        return raw, path
+
+    head = segments[: segments.index("inference") + 1]
+    tail = segments[len(head):]
+    if tail and tail[0] == "go":
+        head.append("go")
+    resolved_path = "/" + "/".join([*head, *family_segments])
+    resolved_base = urlunsplit((parts.scheme, parts.netloc, resolved_path, "", ""))
+    return resolved_base, path
 
 
 def build_auth_headers(api_provider: Mapping[str, Any]) -> dict[str, str]:

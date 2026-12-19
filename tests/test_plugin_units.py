@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import base64
+import struct
 import sys
 import tempfile
 import unittest
@@ -19,6 +21,7 @@ from openai_wire import (  # noqa: E402
     KNOWN_ITEM_SCHEMA_VERSION,
     build_chat_messages,
     build_chat_tools,
+    build_embedding_result,
     build_output_items,
     build_responses_input,
     build_responses_text_config,
@@ -26,13 +29,17 @@ from openai_wire import (  # noqa: E402
     build_response_format,
     build_tool_calls,
     build_usage,
+    parse_embedding_output,
     parse_responses_output,
     parse_tool_arguments,
 )
 from openai_transport import (  # noqa: E402
+    EMBEDDINGS_PATH,
+    INFERENCE_OPENAI_FAMILY,
     TransportSettings,
     describe_network_error,
     build_request_timeout,
+    resolve_inference_endpoint,
     resolve_read_timeout,
 )
 from session_identity import (  # noqa: E402
@@ -739,6 +746,89 @@ class NetworkErrorDescribeTests(unittest.TestCase):
                 text = describe_network_error(self._make(name))
                 self.assertFalse(text.endswith("："))
                 self.assertTrue(text.strip())
+
+
+class InferenceEndpointTests(unittest.TestCase):
+    """API 家族端点解析。"""
+
+    def test_go_model_root_resolves_to_openai_family(self) -> None:
+        base, path = resolve_inference_endpoint(
+            "https://opencode.ai/inference/go/v1/", INFERENCE_OPENAI_FAMILY, EMBEDDINGS_PATH
+        )
+        self.assertEqual(base, "https://opencode.ai/inference/go/openai/v1")
+        self.assertEqual(path, "/embeddings")
+
+    def test_console_model_root_resolves_to_openai_family(self) -> None:
+        base, _ = resolve_inference_endpoint(
+            "https://opencode.ai/inference/v1", INFERENCE_OPENAI_FAMILY, EMBEDDINGS_PATH
+        )
+        self.assertEqual(base, "https://opencode.ai/inference/openai/v1")
+
+    def test_family_root_is_idempotent(self) -> None:
+        for url in (
+            "https://opencode.ai/inference/openai/v1",
+            "https://opencode.ai/inference/go/openai/v1",
+        ):
+            with self.subTest(url=url):
+                base, _ = resolve_inference_endpoint(url, INFERENCE_OPENAI_FAMILY, EMBEDDINGS_PATH)
+                self.assertEqual(base, url)
+
+    def test_other_gateways_keep_base_url(self) -> None:
+        base, path = resolve_inference_endpoint(
+            "https://api.example.com/v1", INFERENCE_OPENAI_FAMILY, EMBEDDINGS_PATH
+        )
+        self.assertEqual(base, "https://api.example.com/v1")
+        self.assertEqual(path, "/embeddings")
+
+    def test_empty_base_url(self) -> None:
+        self.assertEqual(
+            resolve_inference_endpoint("", INFERENCE_OPENAI_FAMILY, EMBEDDINGS_PATH),
+            ("", "/embeddings"),
+        )
+
+
+class EmbeddingWireTests(unittest.TestCase):
+    """嵌入线格式。"""
+
+    def test_parse_float_vector(self) -> None:
+        payload = {"data": [{"embedding": [0.5, 1, -2]}]}
+        self.assertEqual(parse_embedding_output(payload), [0.5, 1.0, -2.0])
+
+    def test_parse_base64_vector(self) -> None:
+        raw = base64.b64encode(struct.pack("<3f", 0.5, 1.0, -2.0)).decode("ascii")
+        payload = {"data": [{"embedding": raw}]}
+        self.assertEqual(parse_embedding_output(payload), [0.5, 1.0, -2.0])
+
+    def test_result_carries_usage(self) -> None:
+        payload = {
+            "data": [{"embedding": [0.1, 0.2]}],
+            "usage": {"prompt_tokens": 7, "total_tokens": 7},
+        }
+        result = build_embedding_result(payload, model_name="qwen3-embedding-8b", provider_name="OpenCode")
+        self.assertEqual(result["embedding"], [0.1, 0.2])
+        self.assertEqual(result["usage"]["prompt_tokens"], 7)
+        self.assertEqual(result["usage"]["total_tokens"], 7)
+        self.assertEqual(result["usage"]["model_name"], "qwen3-embedding-8b")
+        self.assertEqual(result["raw_data"], payload)
+
+    def test_result_without_usage(self) -> None:
+        result = build_embedding_result(
+            {"data": [{"embedding": [1.0]}]}, model_name="m", provider_name="p"
+        )
+        self.assertNotIn("usage", result)
+
+    def test_invalid_payloads_raise(self) -> None:
+        for payload in (
+            {},
+            {"data": []},
+            {"data": [{}]},
+            {"data": [{"embedding": []}]},
+            {"data": [{"embedding": ["not-a-number"]}]},
+            {"data": [{"embedding": "not-base64!!"}]},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(RuntimeError):
+                    parse_embedding_output(payload)
 
 
 if __name__ == "__main__":

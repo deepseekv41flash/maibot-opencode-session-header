@@ -8,8 +8,10 @@ MaiBot 1.3.5 把模型请求统一表达为 ``Context Item`` 快照，而 OpenAI
 
 from __future__ import annotations
 
+import base64
 import json
 import re
+import struct
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -562,6 +564,74 @@ def build_usage(usage: Any, *, model_name: str, provider_name: str) -> dict[str,
         normalized["prompt_cache_hit_tokens"] = hit_value
         normalized["prompt_cache_miss_tokens"] = miss_value
     return normalized
+
+
+# ── Embeddings API（/embeddings）───────────────────────────────
+
+
+def parse_embedding_output(payload: Mapping[str, Any]) -> list[float]:
+    """从 OpenAI 兼容嵌入响应中取出第一条向量。
+
+    兼容默认的浮点数组与 ``encoding_format="base64"``（小端 float32）。
+
+    Args:
+        payload: 网关返回的 JSON。
+
+    Returns:
+        list[float]: 嵌入向量。
+
+    Raises:
+        RuntimeError: 响应缺少 ``data[0].embedding`` 或向量无法解析时抛出。
+    """
+
+    body = _as_mapping(payload)
+    data = body.get("data")
+    first = data[0] if isinstance(data, Sequence) and not isinstance(data, (str, bytes)) and data else None
+    raw = _as_mapping(first).get("embedding")
+    if isinstance(raw, str):
+        try:
+            blob = base64.b64decode(raw, validate=True)
+            if not blob or len(blob) % 4:
+                raise ValueError(f"长度 {len(blob)} 不是非零的 float32 整数倍")
+            return [float(value) for value in struct.unpack(f"<{len(blob) // 4}f", blob)]
+        except (ValueError, TypeError, struct.error) as exc:
+            raise RuntimeError(f"OpenCode 网关嵌入向量 base64 解码失败: {exc}") from exc
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)) or not raw:
+        raise RuntimeError(f"OpenCode 网关嵌入响应缺少 data[0].embedding: {str(payload)[:300]}")
+    try:
+        return [float(value) for value in raw]
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"OpenCode 网关嵌入向量包含非数值元素: {str(payload)[:300]}") from exc
+
+
+def build_embedding_result(
+    payload: Mapping[str, Any],
+    *,
+    model_name: str,
+    provider_name: str,
+) -> dict[str, Any]:
+    """把 OpenAI 兼容嵌入响应转换为宿主可消费的响应字典。
+
+    Args:
+        payload: 网关返回的 JSON。
+        model_name: 本次模型名。
+        provider_name: 本次 Provider 名。
+
+    Returns:
+        dict[str, Any]: 含 ``embedding`` / ``usage`` / ``raw_data`` 的响应字典。
+
+    Raises:
+        RuntimeError: 响应无法解析时抛出。
+    """
+
+    result: dict[str, Any] = {
+        "embedding": parse_embedding_output(payload),
+        "raw_data": dict(payload),
+    }
+    usage = build_usage(_as_mapping(payload).get("usage"), model_name=model_name, provider_name=provider_name)
+    if usage is not None:
+        result["usage"] = usage
+    return result
 
 
 # ── Responses API（/responses）────────────────────────────────
